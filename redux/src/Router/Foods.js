@@ -1,3 +1,4 @@
+
 import { useEffect, useState } from "react";
 import { useDispatch } from "react-redux";
 import { add } from "../Store/cartSlice";
@@ -10,13 +11,15 @@ import {
   FaLinkedin,
 } from "react-icons/fa";
 
-import DATAS from "./Datadetail";
+const API_URL = `${
+  process.env.REACT_APP_API || "http://localhost:5000"
+}/api/foods`;
 
 const Foods = () => {
   const dispatch = useDispatch();
   const itemsPerPage = 12;
 
-  const [foods, setFoods] = useState(DATAS);
+  const [foods, setFoods] = useState([]);
   const [currentPage, setCurrentPage] = useState(1);
   const [searchTerm, setSearchTerm] = useState("");
   const [sortOrder, setSortOrder] = useState("default");
@@ -24,11 +27,16 @@ const Foods = () => {
   useEffect(() => {
     const fetchFoods = async () => {
       try {
-        const response = await fetch(`${process.env.REACT_APP_API || "http://localhost:5000"}/api/foods`);
+        const response = await fetch(API_URL);
+
+        if (!response.ok) {
+          throw new Error("Failed to fetch foods");
+        }
+
         const data = await response.json();
 
-        if (data.success) {
-          const backendFoods = (data.foods || []).map((food) => ({
+        if (data.success && Array.isArray(data.foods)) {
+          const backendFoods = data.foods.map((food) => ({
             id: `backend-${food.id}`,
             dbId: food.id,
             title: food.name,
@@ -42,29 +50,19 @@ const Foods = () => {
             source: "backend",
           }));
 
-          const staticFoods = DATAS.map((item) => ({
-            ...item,
-            title: item.title || item.name,
-            name: item.name || item.title,
-            price: Number(item.price || 0),
-            source: "static",
-          }));
-
-          setFoods([...backendFoods, ...staticFoods]);
+          setFoods(backendFoods);
         } else {
-          setFoods(DATAS);
+          setFoods([]);
         }
       } catch (error) {
-        console.log("Fetch Foods Error:", error);
-        setFoods(DATAS);
+        console.error("Fetch Foods Error:", error);
+        setFoods([]);
       }
     };
 
     fetchFoods();
 
-    const interval = setInterval(() => {
-      fetchFoods();
-    }, 3000);
+    const interval = setInterval(fetchFoods, 3000);
 
     return () => clearInterval(interval);
   }, []);
@@ -74,9 +72,13 @@ const Foods = () => {
   );
 
   if (sortOrder === "priceLow") {
-    filteredFoods.sort((a, b) => Number(a.price) - Number(b.price));
+    filteredFoods.sort(
+      (a, b) => Number(a.price) - Number(b.price)
+    );
   } else if (sortOrder === "priceHigh") {
-    filteredFoods.sort((a, b) => Number(b.price) - Number(a.price));
+    filteredFoods.sort(
+      (a, b) => Number(b.price) - Number(a.price)
+    );
   } else if (sortOrder === "Alphabetically, A-Z") {
     filteredFoods.sort((a, b) =>
       String(a.title || "").localeCompare(String(b.title || ""))
@@ -87,7 +89,9 @@ const Foods = () => {
     );
   }
 
-  const totalPages = Math.ceil(filteredFoods.length / itemsPerPage) || 1;
+  const totalPages =
+    Math.ceil(filteredFoods.length / itemsPerPage) || 1;
+
   const safeCurrentPage = Math.min(currentPage, totalPages);
   const startIndex = (safeCurrentPage - 1) * itemsPerPage;
 
@@ -103,15 +107,22 @@ const Foods = () => {
   };
 
   const handleAddToCart = (item) => {
+    if (!item.dbId) {
+      alert("Invalid food item. Please refresh the page.");
+      return;
+    }
+
     dispatch(
       add({
         id: item.id,
+        dbId: item.dbId,
         title: item.title,
-        name: item.name || item.title,
+        name: item.name,
         price: Number(item.price),
         image: item.image,
-        category: item.category || "",
-        description: item.description || "",
+        category: item.category,
+        description: item.description,
+        source: "backend",
       })
     );
 
@@ -144,19 +155,23 @@ const Foods = () => {
             <option value="default">Default</option>
             <option value="priceLow">Price: Low to High</option>
             <option value="priceHigh">Price: High to Low</option>
-            <option value="Alphabetically, A-Z">Alphabetically, A-Z</option>
-            <option value="Alphabetically, Z-A">Alphabetically, Z-A</option>
+            <option value="Alphabetically, A-Z">
+              Alphabetically, A-Z
+            </option>
+            <option value="Alphabetically, Z-A">
+              Alphabetically, Z-A
+            </option>
           </select>
         </div>
 
         <div className="food-grid">
           {currentFoods.length === 0 ? (
-            <p>No matching food found.</p>
+            <p>No food items available.</p>
           ) : (
             currentFoods.map((item) => (
               <div
                 className="food-card"
-                key={`${item.source || "food"}-${item.id}`}
+                key={item.dbId}
               >
                 <img
                   src={
@@ -174,7 +189,10 @@ const Foods = () => {
                   ₹{Number(item.price || 0).toFixed(2)}
                 </div>
 
-                <button type="button" onClick={() => handleAddToCart(item)}>
+                <button
+                  type="button"
+                  onClick={() => handleAddToCart(item)}
+                >
                   Add to Cart
                 </button>
               </div>
@@ -197,7 +215,9 @@ const Foods = () => {
                 type="button"
                 key={index}
                 onClick={() => handlePageChange(index + 1)}
-                className={safeCurrentPage === index + 1 ? "active" : ""}
+                className={
+                  safeCurrentPage === index + 1 ? "active" : ""
+                }
               >
                 {index + 1}
               </button>

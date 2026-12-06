@@ -1,3 +1,4 @@
+
 const express = require("express");
 const router = express.Router();
 
@@ -9,19 +10,15 @@ const {
   deleteFood,
 } = require("../controllers/foodController");
 
-// Get all foods
-router.get("/", getFoods);
+const adminMiddleware = require("../middleware/adminMiddleware");
 
-// Get single food
+// Public routes
+router.get("/", getFoods);
 router.get("/:id", getFoodById);
 
-// Add food
-router.post("/", addFood);
-
-// Update food
-router.put("/:id", updateFood);
-
-// Delete food
-router.delete("/:id", deleteFood);
+// Admin-only routes
+router.post("/", adminMiddleware, addFood);
+router.put("/:id", adminMiddleware, updateFood);
+router.delete("/:id", adminMiddleware, deleteFood);
 
 module.exports = router;

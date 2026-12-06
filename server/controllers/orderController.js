@@ -1,4 +1,6 @@
+﻿
 const db = require("../config/db");
+const { calculateOrderPricing } = require("../services/orderPricing");
 
 /* =========================
    HELPER: ORDER RESPONSE
@@ -21,9 +23,11 @@ const formatOrderResponse = (order, items = []) => {
 };
 
 /* =========================
-   PLACE ORDER + AUTO RIDER ASSIGN
+   PLACE ORDER - SECURE PRICING
 ========================= */
 exports.placeOrder = async (req, res) => {
+  let connection;
+
   try {
     const userId = req.user.id;
 
@@ -36,26 +40,89 @@ exports.placeOrder = async (req, res) => {
       pinCode,
       paymentMethod,
       cartItems,
+    } = req.body;
+
+    // 1. Validate delivery information
+    if (
+      typeof name !== "string" ||
+      !name.trim() ||
+      typeof phone !== "string" ||
+      !phone.trim() ||
+      typeof address !== "string" ||
+      !address.trim() ||
+      typeof city !== "string" ||
+      !city.trim() ||
+      typeof state !== "string" ||
+      !state.trim() ||
+      typeof pinCode !== "string" ||
+      !pinCode.trim()
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Complete delivery information is required",
+      });
+    }
+
+    // 2. Validate payment method
+    const allowedMethods = ["cod", "wallet", "upi", "card"];
+
+    if (!allowedMethods.includes(paymentMethod)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid payment method",
+      });
+    }
+
+    // 3. Calculate verified cart prices using database records
+    let pricing;
+
+    try {
+      pricing = await calculateOrderPricing(cartItems);
+    } catch (pricingError) {
+      const clientErrors = [
+        "Invalid or empty cart",
+        "Invalid food ID or quantity",
+        "One or more food items are unavailable",
+        "Invalid food price in database",
+      ];
+
+      if (clientErrors.includes(pricingError.message)) {
+        return res.status(400).json({
+          success: false,
+          message: pricingError.message,
+        });
+      }
+
+      throw pricingError;
+    }
+
+    const {
+      orderItems,
       subtotal,
       gst,
       deliveryFee,
       discount,
       total,
-    } = req.body;
+      totalCents,
+    } = pricing;
 
-    if (!cartItems || cartItems.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Cart is empty",
-      });
-    }
+    // 7. Begin MySQL transaction
+    connection = await db.getConnection();
 
-    const [users] = await db.query(
-      "SELECT id, email, wallet_balance FROM users WHERE id = ?",
+    await connection.beginTransaction();
+
+    // Lock user record while checking wallet
+    const [users] = await connection.query(
+      `SELECT id, email, wallet_balance
+       FROM users
+       WHERE id = ?
+       FOR UPDATE`,
       [userId]
     );
 
     if (users.length === 0) {
+      await connection.rollback();
+
       return res.status(404).json({
         success: false,
         message: "User not found",
@@ -64,66 +131,94 @@ exports.placeOrder = async (req, res) => {
 
     const user = users[0];
 
-    const [activeOrders] = await db.query(
-      `SELECT id FROM orders
+    // 8. Check active orders
+    const [activeOrders] = await connection.query(
+      `SELECT id
+       FROM orders
        WHERE user_id = ?
        AND is_active = 1
-       AND status NOT IN ('Delivered ✅', 'Cancelled ❌')`,
+       AND status NOT IN ('Delivered âœ…', 'Cancelled âŒ')`,
       [userId]
     );
 
     if (activeOrders.length > 0) {
+      await connection.rollback();
+
       return res.status(400).json({
         success: false,
         message: "You already have one active order",
       });
     }
 
+    // 9. Secure wallet payment
     if (paymentMethod === "wallet") {
-      const walletBalance = Number(user.wallet_balance || 0);
+      const walletBalanceCents = Math.round(
+        Number(user.wallet_balance || 0) * 100
+      );
 
-      if (walletBalance < Number(total)) {
+      if (
+        !Number.isSafeInteger(walletBalanceCents) ||
+        walletBalanceCents < totalCents
+      ) {
+        await connection.rollback();
+
         return res.status(400).json({
           success: false,
           message: "Insufficient wallet balance",
         });
       }
 
-      const newBalance = walletBalance - Number(total);
+      const newBalanceCents =
+        walletBalanceCents - totalCents;
 
-      await db.query("UPDATE users SET wallet_balance = ? WHERE id = ?", [
-        newBalance,
-        userId,
-      ]);
+      await connection.query(
+        "UPDATE users SET wallet_balance = ? WHERE id = ?",
+        [newBalanceCents / 100, userId]
+      );
 
-      await db.query(
+      await connection.query(
         `INSERT INTO wallet_transactions
-         (user_id, type, amount, old_balance, new_balance, payment_method, note)
+         (
+           user_id,
+           type,
+           amount,
+           old_balance,
+           new_balance,
+           payment_method,
+           note
+         )
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
         [
           userId,
           "deduct",
-          Number(total),
-          walletBalance,
-          newBalance,
+          total,
+          walletBalanceCents / 100,
+          newBalanceCents / 100,
           "wallet",
           "Order payment",
         ]
       );
     }
 
-   const [availableRiders] = await db.query(
-  `SELECT id, name, phone, vehicle
-   FROM riders
-   WHERE LOWER(TRIM(status)) = 'available'
-   AND (assigned_order_id IS NULL OR assigned_order_id = 0)
-   ORDER BY id ASC
-   LIMIT 1`
-);
-    const rider = availableRiders.length > 0 ? availableRiders[0] : null;
+    // 10. Find available rider
+    const [availableRiders] = await connection.query(
+      `SELECT id, name, phone, vehicle
+       FROM riders
+       WHERE LOWER(TRIM(status)) = 'available'
+       AND (
+         assigned_order_id IS NULL
+         OR assigned_order_id = 0
+       )
+       ORDER BY id ASC
+       LIMIT 1
+       FOR UPDATE`
+    );
+
+    const rider = availableRiders[0] || null;
     const riderId = rider ? rider.id : null;
 
-    const [orderResult] = await db.query(
+    // 11. Insert order with server-calculated totals
+    const [orderResult] = await connection.query(
       `INSERT INTO orders
        (
         user_id,
@@ -149,19 +244,19 @@ exports.placeOrder = async (req, res) => {
       [
         userId,
         user.email,
-        name,
-        phone,
-        address,
-        city,
-        state,
-        pinCode,
+        name.trim(),
+        phone.trim(),
+        address.trim(),
+        city.trim(),
+        state.trim(),
+        pinCode.trim(),
         paymentMethod,
-        Number(subtotal || 0),
-        Number(gst || 0),
-        Number(deliveryFee || 0),
-        Number(discount || 0),
-        Number(total || 0),
-        "Preparing 🍳",
+        subtotal,
+        gst,
+        deliveryFee,
+        discount,
+        total,
+        "Preparing ðŸ³",
         1,
         riderId,
       ]
@@ -169,24 +264,33 @@ exports.placeOrder = async (req, res) => {
 
     const orderId = orderResult.insertId;
 
-    for (const item of cartItems) {
-      await db.query(
+    // 12. Insert verified order items
+    for (const item of orderItems) {
+      await connection.query(
         `INSERT INTO order_items
-         (order_id, food_id, title, price, quantity, image)
+         (
+           order_id,
+           food_id,
+           title,
+           price,
+           quantity,
+           image
+         )
          VALUES (?, ?, ?, ?, ?, ?)`,
         [
           orderId,
-          String(item.id || item.dbId || ""),
-          item.title || item.name || "",
-          Number(item.price || 0),
-          Number(item.quantity || item.qty || 1),
-          item.image || "",
+          item.foodId,
+          item.title,
+          item.price,
+          item.quantity,
+          item.image,
         ]
       );
     }
 
+    // 13. Assign rider
     if (riderId) {
-      await db.query(
+      await connection.query(
         `UPDATE riders
          SET status = 'Busy',
              assigned_order_id = ?
@@ -195,7 +299,8 @@ exports.placeOrder = async (req, res) => {
       );
     }
 
-    const [orders] = await db.query(
+    // 14. Retrieve saved order
+    const [orders] = await connection.query(
       `SELECT
         o.*,
         r.name AS rider_name,
@@ -207,28 +312,47 @@ exports.placeOrder = async (req, res) => {
       [orderId]
     );
 
-    const [items] = await db.query(
+    const [items] = await connection.query(
       "SELECT * FROM order_items WHERE order_id = ?",
       [orderId]
     );
 
-    const finalOrder = formatOrderResponse(orders[0], items);
+    // 15. Commit transaction
+    await connection.commit();
 
-    res.status(201).json({
+    const finalOrder = formatOrderResponse(
+      orders[0],
+      items
+    );
+
+    return res.status(201).json({
       success: true,
       message: riderId
         ? "Order placed and rider assigned"
         : "Order placed, no rider available",
       order: finalOrder,
     });
-  } catch (error) {
-    console.log("Place Order Error:", error);
 
-    res.status(500).json({
+  } catch (error) {
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error("Order rollback failed:", rollbackError);
+      }
+    }
+
+    console.error("Place Order Error:", error);
+
+    return res.status(500).json({
       success: false,
-      message: "Order place failed",
-      error: error.message,
+      message: "Unable to place order",
     });
+
+  } finally {
+    if (connection) {
+      connection.release();
+    }
   }
 };
 
@@ -262,23 +386,24 @@ exports.getMyOrders = async (req, res) => {
 
     const finalOrders = orders.map((order) => {
       const orderItems = items.filter(
-        (item) => Number(item.order_id) === Number(order.id)
+        (item) =>
+          Number(item.order_id) === Number(order.id)
       );
 
       return formatOrderResponse(order, orderItems);
     });
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       orders: finalOrders,
     });
-  } catch (error) {
-    console.log("Get My Orders Error:", error);
 
-    res.status(500).json({
+  } catch (error) {
+    console.error("Get My Orders Error:", error);
+
+    return res.status(500).json({
       success: false,
       message: "Orders fetch failed",
-      error: error.message,
     });
   }
 };
@@ -312,10 +437,16 @@ exports.updateOrderStatus = async (req, res) => {
     }
 
     const isActive =
-      status !== "Delivered ✅" && status !== "Cancelled ❌" ? 1 : 0;
+      status !== "Delivered âœ…" &&
+      status !== "Cancelled âŒ"
+        ? 1
+        : 0;
 
-    const deliveredAt = status === "Delivered ✅" ? new Date() : null;
-    const cancelledAt = status === "Cancelled ❌" ? new Date() : null;
+    const deliveredAt =
+      status === "Delivered âœ…" ? new Date() : null;
+
+    const cancelledAt =
+      status === "Cancelled âŒ" ? new Date() : null;
 
     await db.query(
       `UPDATE orders
@@ -324,10 +455,20 @@ exports.updateOrderStatus = async (req, res) => {
            delivered_at = ?,
            cancelled_at = ?
        WHERE id = ? AND user_id = ?`,
-      [status, isActive, deliveredAt, cancelledAt, id, userId]
+      [
+        status,
+        isActive,
+        deliveredAt,
+        cancelledAt,
+        id,
+        userId,
+      ]
     );
 
-    if (status === "Delivered ✅" || status === "Cancelled ❌") {
+    if (
+      status === "Delivered âœ…" ||
+      status === "Cancelled âŒ"
+    ) {
       await db.query(
         `UPDATE riders
          SET status = 'Available',
@@ -354,18 +495,18 @@ exports.updateOrderStatus = async (req, res) => {
       [id]
     );
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       message: "Order status updated",
       order: formatOrderResponse(updatedOrders[0], items),
     });
-  } catch (error) {
-    console.log("Update Order Status Error:", error);
 
-    res.status(500).json({
+  } catch (error) {
+    console.error("Update Order Status Error:", error);
+
+    return res.status(500).json({
       success: false,
       message: "Order status update failed",
-      error: error.message,
     });
   }
 };

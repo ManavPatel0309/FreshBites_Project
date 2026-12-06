@@ -1,14 +1,11 @@
-import React, { useMemo, useState } from "react";
+
+import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useDispatch } from "react-redux";
-import { QRCodeCanvas } from "qrcode.react";
 import { clearCart } from "../Store/cartSlice";
 
-const OWNER_UPI_ID =
-  process.env.REACT_APP_OWNER_UPI_ID || "9979329978@ybl";
-
-const OWNER_NAME =
-  process.env.REACT_APP_OWNER_NAME || "Fresh Bites";
+const API_URL =
+  process.env.REACT_APP_API || "http://localhost:5000";
 
 const Payment = () => {
   const navigate = useNavigate();
@@ -24,60 +21,60 @@ const Payment = () => {
     }
   };
 
-  const getCurrentUser = () => {
-    return safeJsonParse(localStorage.getItem("user"), null);
-  };
+  const user = safeJsonParse(localStorage.getItem("user"), null);
 
-  const getUserKeys = () => {
-    const user = getCurrentUser();
-    const userId = user?.id || user?.email || "guest";
+  const userId = user?.id || user?.email || "guest";
 
-    return {
-      userId,
-      orderKey: `orders_${userId}`,
-      currentOrderKey: `currentOrder_${userId}`,
-      pendingOrderKey: `pendingOrder_${userId}`,
-    };
-  };
-
-  const { orderKey, currentOrderKey, pendingOrderKey } = getUserKeys();
+  const pendingOrderKey = `pendingOrder_${userId}`;
+  const orderKey = `orders_${userId}`;
+  const currentOrderKey = `currentOrder_${userId}`;
 
   const order =
     safeJsonParse(localStorage.getItem(pendingOrderKey), null) ||
-    safeJsonParse(localStorage.getItem("pendingOrder"), null) ||
-    {};
+    safeJsonParse(localStorage.getItem("pendingOrder"), null);
 
-  const paymentMethod = String(order.paymentMethod || "").toLowerCase();
+  const paymentMethod = String(
+    order?.paymentMethod || ""
+  ).toLowerCase();
 
-  const createUpiLink = (amount, orderId) => {
-    const params = new URLSearchParams({
-      pa: OWNER_UPI_ID,
-      pn: OWNER_NAME,
-      am: Number(amount || 0).toFixed(2),
-      cu: "INR",
-      tn: `Fresh Bites Order ${orderId || Date.now()}`,
+  const loadRazorpayScript = () => {
+    return new Promise((resolve) => {
+      if (window.Razorpay) {
+        resolve(true);
+        return;
+      }
+
+      const script = document.createElement("script");
+
+      script.src = "https://checkout.razorpay.com/v1/checkout.js";
+      script.async = true;
+
+      script.onload = () => resolve(true);
+      script.onerror = () => resolve(false);
+
+      document.body.appendChild(script);
     });
-
-    return `upi://pay?${params.toString()}`;
   };
 
-  const upiLink = useMemo(() => {
-    return createUpiLink(order.total, order.orderId || order.id);
-  }, [order.total, order.orderId, order.id]);
-
   const saveOrderLocal = (orderData) => {
-    const oldOrders = safeJsonParse(localStorage.getItem(orderKey), []);
+    const oldOrders = safeJsonParse(
+      localStorage.getItem(orderKey),
+      []
+    );
+
+    const orderId = orderData.orderId || orderData.id;
 
     const exists = oldOrders.some(
-      (item) => Number(item.orderId) === Number(orderData.orderId)
+      (item) =>
+        Number(item.orderId || item.id) === Number(orderId)
     );
 
     const updatedOrders = exists
       ? oldOrders.map((item) =>
-        Number(item.orderId) === Number(orderData.orderId)
-          ? orderData
-          : item
-      )
+          Number(item.orderId || item.id) === Number(orderId)
+            ? orderData
+            : item
+        )
       : [...oldOrders, orderData];
 
     localStorage.setItem(orderKey, JSON.stringify(updatedOrders));
@@ -90,128 +87,254 @@ const Payment = () => {
     localStorage.removeItem("cartItems");
   };
 
-  const handlePaymentSuccess = async () => {
-    try {
-      if (loading) return;
+  const handlePayment = async () => {
+    if (loading) return;
 
+    try {
       const token = localStorage.getItem("token");
 
       if (!token) {
-        alert("Please login first");
+        alert("Please login first.");
         navigate("/login");
         return;
       }
 
-      if (!order || !order.cartItems || order.cartItems.length === 0) {
-        alert("No pending order found");
+      if (
+        !order ||
+        !Array.isArray(order.cartItems) ||
+        order.cartItems.length === 0
+      ) {
+        alert("No pending order found. Please checkout again.");
+        navigate("/cart");
+        return;
+      }
+
+      if (!["upi", "card"].includes(paymentMethod)) {
+        alert("Invalid payment method. Please checkout again.");
         navigate("/cart");
         return;
       }
 
       setLoading(true);
 
-      const finalPendingOrder = {
-        ...order,
-        paymentMethod,
-        paymentStatus: paymentMethod === "upi" ? "Paid by UPI" : "Paid",
-        ownerUpiId: paymentMethod === "upi" ? OWNER_UPI_ID : "",
-        ownerUpiName: paymentMethod === "upi" ? OWNER_NAME : "",
-        upiPaymentLink: paymentMethod === "upi" ? upiLink : "",
-      };
+      // 1. Load Razorpay Checkout.
+      const scriptLoaded = await loadRazorpayScript();
 
-      const response = await fetch(
-        `${process.env.REACT_APP_API || "http://localhost:5000"}/api/orders`,
+      if (!scriptLoaded) {
+        throw new Error("Unable to load Razorpay Checkout.");
+      }
+
+      // 2. Ask the backend to calculate the trusted amount
+      // and create a Razorpay order.
+      const createResponse = await fetch(
+        `${API_URL}/api/payment/create-order`,
         {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify(finalPendingOrder),
+          body: JSON.stringify({
+            order,
+          }),
         }
       );
 
-      const data = await response.json();
+      const createData = await createResponse.json();
 
-      if (data.success) {
-        const backendOrder = data.order;
+      if (!createResponse.ok || !createData.success) {
+        throw new Error(
+          createData.message || "Unable to create payment order."
+        );
+      }
 
-        const finalOrder = {
-          ...finalPendingOrder,
-          ...backendOrder,
-          orderId: backendOrder.orderId || backendOrder.id,
-          cartItems:
-            backendOrder.cartItems ||
-            backendOrder.items ||
-            finalPendingOrder.cartItems,
-          items:
-            backendOrder.items ||
-            backendOrder.cartItems ||
-            finalPendingOrder.cartItems,
-          status: backendOrder.status || "Preparing 🍳",
-          isActive:
-            backendOrder.is_active !== undefined
-              ? Boolean(backendOrder.is_active)
-              : true,
-          is_active:
-            backendOrder.is_active !== undefined
-              ? backendOrder.is_active
-              : 1,
-          orderDate:
-            backendOrder.order_date ||
-            backendOrder.orderDate ||
-            new Date().toISOString(),
-          paymentMethod:
-            backendOrder.payment_method ||
-            backendOrder.paymentMethod ||
-            paymentMethod,
-          riderName:
-            backendOrder.rider_name ||
-            backendOrder.riderName ||
-            "",
-          riderPhone:
-            backendOrder.rider_phone ||
-            backendOrder.riderPhone ||
-            "",
-          riderVehicle:
-            backendOrder.rider_vehicle ||
-            backendOrder.riderVehicle ||
-            "",
-        };
+      const razorpayOrder =
+        createData.razorpayOrder || createData.order;
 
-        saveOrderLocal(finalOrder);
+      if (!razorpayOrder?.id || !createData.keyId) {
+        throw new Error("Invalid Razorpay order response.");
+      }
 
-        localStorage.removeItem(pendingOrderKey);
-        localStorage.removeItem("pendingOrder");
+      // 3. Open Razorpay Checkout.
+      const options = {
+        key: createData.keyId,
+        amount: razorpayOrder.amount,
+        currency: razorpayOrder.currency || "INR",
+        name: "Fresh Bites",
+        description: "FreshBites Food Order",
+        order_id: razorpayOrder.id,
 
-        handleClearCart();
+        prefill: {
+          name: order.addressData?.name || "",
+          contact: order.addressData?.phone || "",
+        },
 
-        window.dispatchEvent(new Event("orderUpdated"));
+        theme: {
+          color: "#e63946",
+        },
 
-        alert(
-          finalOrder.riderName
-            ? `Payment marked paid ✅ Rider assigned: ${finalOrder.riderName}`
-            : "Payment marked paid ✅ Order placed"
+        modal: {
+          ondismiss: () => {
+            setLoading(false);
+          },
+        },
+
+        handler: async (paymentResponse) => {
+          try {
+            // 4. Verify payment with the backend.
+            const verifyResponse = await fetch(
+              `${API_URL}/api/payment/verify`,
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({
+                  razorpay_order_id:
+                    paymentResponse.razorpay_order_id,
+
+                  razorpay_payment_id:
+                    paymentResponse.razorpay_payment_id,
+
+                  razorpay_signature:
+                    paymentResponse.razorpay_signature,
+                }),
+              }
+            );
+
+            const verifyData = await verifyResponse.json();
+
+            if (!verifyResponse.ok || !verifyData.success) {
+              throw new Error(
+                verifyData.message ||
+                  "Payment verification failed."
+              );
+            }
+
+            // 5. Save the backend-confirmed order.
+            const backendOrder = verifyData.order;
+
+            if (!backendOrder) {
+              throw new Error(
+                "Payment verified, but order details were not returned."
+              );
+            }
+
+            const finalOrder = {
+              ...backendOrder,
+
+              orderId:
+                backendOrder.orderId || backendOrder.id,
+
+              cartItems:
+                backendOrder.cartItems ||
+                backendOrder.items ||
+                [],
+
+              items:
+                backendOrder.items ||
+                backendOrder.cartItems ||
+                [],
+
+              status:
+                backendOrder.status || "Preparing 🍳",
+
+              isActive:
+                backendOrder.is_active !== undefined
+                  ? Boolean(backendOrder.is_active)
+                  : true,
+
+              paymentStatus: "Paid",
+              paymentMethod:
+                backendOrder.payment_method ||
+                paymentMethod,
+
+              orderDate:
+                backendOrder.order_date ||
+                backendOrder.orderDate ||
+                new Date().toISOString(),
+
+              riderName:
+                backendOrder.rider_name ||
+                backendOrder.riderName ||
+                "",
+
+              riderPhone:
+                backendOrder.rider_phone ||
+                backendOrder.riderPhone ||
+                "",
+
+              riderVehicle:
+                backendOrder.rider_vehicle ||
+                backendOrder.riderVehicle ||
+                "",
+            };
+
+            saveOrderLocal(finalOrder);
+
+            // Clear pending order only after backend verification.
+            localStorage.removeItem(pendingOrderKey);
+            localStorage.removeItem("pendingOrder");
+
+            handleClearCart();
+
+            window.dispatchEvent(new Event("orderUpdated"));
+
+            alert(
+              "Payment successful! Your FreshBites order has been placed."
+            );
+
+            navigate("/tracking");
+          } catch (error) {
+            console.error("Payment Verification Error:", error);
+
+            alert(
+              error.message ||
+                "Payment verification failed. Please contact support."
+            );
+
+            setLoading(false);
+          }
+        },
+      };
+
+      const razorpay = new window.Razorpay(options);
+
+      razorpay.on("payment.failed", (response) => {
+        console.error(
+          "Razorpay Payment Failed:",
+          response.error
         );
 
-        navigate("/tracking");
-      } else {
-        alert(data.message || "Order place failed");
-      }
+        alert(
+          response.error?.description ||
+            "Payment failed. Please try again."
+        );
+
+        setLoading(false);
+      });
+
+      razorpay.open();
+
     } catch (error) {
-      console.log("Payment Error:", error);
-      alert("Server Error while payment");
-    } finally {
+      console.error("Payment Error:", error);
+
+      alert(
+        error.message || "Unable to process payment."
+      );
+
       setLoading(false);
     }
   };
 
-  if (!order || !order.total) {
+  if (!order || !order.cartItems?.length) {
     return (
       <div className="payment-page">
         <div className="payment-card">
           <h2>🚫 No Pending Payment</h2>
-          <p>Please checkout again.</p>
+
+          <p>Please go back and checkout again.</p>
 
           <button
             type="button"
@@ -228,7 +351,7 @@ const Payment = () => {
   return (
     <div className="payment-page">
       <div className="payment-card">
-        <h2>💳 Payment</h2>
+        <h2>💳 Secure Payment</h2>
 
         <div className="payment-info">
           <p>
@@ -237,74 +360,38 @@ const Payment = () => {
           </p>
 
           <p>
-            <strong>Order Amount:</strong> ₹
-            {Number(order.total || 0).toFixed(2)}
+            <strong>Order Amount:</strong>{" "}
+            Calculated securely by FreshBites server
           </p>
         </div>
 
-        {paymentMethod === "upi" && (
-          <div className="upi-box">
-            <img
-              src="https://upload.wikimedia.org/wikipedia/commons/thumb/f/f2/UPI-Logo-vector.svg/2560px-UPI-Logo-vector.svg.png"
-              alt="UPI"
-              width="150"
-            />
+        <div className="card-payment">
+          <h3>🔒 Razorpay Secure Checkout</h3>
 
-            <h3>Scan QR Code & Pay</h3>
+          <p>
+            Complete your payment securely using Razorpay.
+          </p>
 
-            <div className="upi-qr-box">
-              <QRCodeCanvas value={upiLink} size={230} />
-            </div>
-
-            <p>
-              Pay To: <strong>{OWNER_NAME}</strong>
-            </p>
-
-            <p>
-              Owner UPI ID: <strong>{OWNER_UPI_ID}</strong>
-            </p>
-
-            <p>
-              Amount:{" "}
-              <strong>₹{Number(order.total || 0).toFixed(2)}</strong>
-            </p>
-
-            <p style={{ color: "green", fontWeight: "bold" }}>
-              ✅ After payment, click below button to confirm.
-            </p>
-
-            <p style={{ fontSize: "14px" }}>
-              This QR code is for website owner payment. Do not enter customer
-              UPI ID here.
-            </p>
-          </div>
-        )}
-
-        {paymentMethod === "card" && (
-          <div className="card-payment">
-            <h3>💳 Card Payment</h3>
-            <p>Card payment demo verified successfully.</p>
-            <p>
-              Card:{" "}
-              {order.cardNumber
-                ? `**** **** **** ${String(order.cardNumber).slice(-4)}`
-                : "N/A"}
-            </p>
-          </div>
-        )}
+          <p>
+            Your order will be placed only after successful
+            payment verification.
+          </p>
+        </div>
 
         <button
           type="button"
           className="pay-now-btn"
-          onClick={handlePaymentSuccess}
+          onClick={handlePayment}
           disabled={loading}
         >
           {loading
             ? "Processing..."
-            : paymentMethod === "upi"
-              ? "✅ I Have Paid - Place Order"
-              : `Pay ₹${Number(order.total || 0).toFixed(2)}`}
+            : "Pay Securely with Razorpay"}
         </button>
+
+        <p style={{ fontSize: "13px", marginTop: "15px" }}>
+          Secure test payment powered by Razorpay.
+        </p>
       </div>
     </div>
   );

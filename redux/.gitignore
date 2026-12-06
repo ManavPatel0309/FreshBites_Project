@@ -1,15 +1,23 @@
-node_modules
+# Environment variables and secrets
 .env
-build
-dist
-
-server/node_modules
+.env.*
+!.env.example
 server/.env
-
-redux/node_modules
 redux/.env
-redux/build
 
+# Dependencies
+node_modules/
+server/node_modules/
+redux/node_modules/
+
+# Build output
+redux/build/
+build/
+dist/
+
+# Logs
+npm-debug.log*
+yarn-error.log*
+
+# OS files
 .DS_Store
-npm-debug.log
-yarn-error.log

@@ -1,3 +1,4 @@
+
 const db = require("../config/db");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
@@ -70,9 +71,10 @@ exports.login = async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    const [rows] = await db.query("SELECT * FROM users WHERE email = ?", [
-      email,
-    ]);
+    const [rows] = await db.query(
+      "SELECT * FROM users WHERE email = ?",
+      [email]
+    );
 
     if (rows.length === 0) {
       return res.status(400).json({
@@ -88,7 +90,14 @@ exports.login = async (req, res) => {
     if (!isMatch) {
       return res.status(401).json({
         success: false,
-        message: "Invalid Password",
+        message: "Invalid email or password",
+      });
+    }
+
+    if (!process.env.JWT_SECRET) {
+      return res.status(500).json({
+        success: false,
+        message: "Authentication configuration error",
       });
     }
 
@@ -97,7 +106,7 @@ exports.login = async (req, res) => {
         id: user.id,
         email: user.email,
       },
-      process.env.JWT_SECRET || "mysecretkey",
+      process.env.JWT_SECRET,
       {
         expiresIn: "7d",
       }
@@ -125,9 +134,10 @@ exports.getProfile = async (req, res) => {
   try {
     const userId = req.user.id;
 
-    const [rows] = await db.query("SELECT * FROM users WHERE id = ?", [
-      userId,
-    ]);
+    const [rows] = await db.query(
+      "SELECT * FROM users WHERE id = ?",
+      [userId]
+    );
 
     if (rows.length === 0) {
       return res.status(404).json({
@@ -168,14 +178,13 @@ exports.updateProfile = async (req, res) => {
 
     await db.query(
       `UPDATE users
-       SET
-       name = ?,
-       phone = ?,
-       dob = ?,
-       alt_phone = ?,
-       age = ?,
-       address = ?,
-       profile_photo = ?
+       SET name = ?,
+           phone = ?,
+           dob = ?,
+           alt_phone = ?,
+           age = ?,
+           address = ?,
+           profile_photo = ?
        WHERE id = ?`,
       [
         name || "",
@@ -189,11 +198,19 @@ exports.updateProfile = async (req, res) => {
       ]
     );
 
-    const [rows] = await db.query("SELECT * FROM users WHERE id = ?", [
-      userId,
-    ]);
+    const [rows] = await db.query(
+      "SELECT * FROM users WHERE id = ?",
+      [userId]
+    );
 
-    res.status(200).json({
+    if (rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found",
+      });
+    }
+
+    return res.status(200).json({
       success: true,
       message: "Profile Updated",
       user: getUserResponse(rows[0]),
@@ -201,84 +218,9 @@ exports.updateProfile = async (req, res) => {
   } catch (error) {
     console.log("Update Profile Error:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Server Error",
-      error: error.message,
-    });
-  }
-};
-
-// ================= ADD WALLET MONEY =================
-exports.addWalletMoney = async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const { amount, paymentMethod = "wallet" } = req.body;
-
-    const addAmount = Number(amount);
-
-    if (!addAmount || addAmount <= 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid amount",
-      });
-    }
-
-    const [users] = await db.query(
-      "SELECT id, wallet_balance FROM users WHERE id = ?",
-      [userId]
-    );
-
-    if (users.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "User not found",
-      });
-    }
-
-    const oldBalance = Number(users[0].wallet_balance || 0);
-    const newBalance = oldBalance + addAmount;
-
-    await db.query("UPDATE users SET wallet_balance = ? WHERE id = ?", [
-      newBalance,
-      userId,
-    ]);
-
-    await db.query(
-      `INSERT INTO wallet_transactions
-       (user_id, type, amount, old_balance, new_balance, payment_method, note)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [
-        userId,
-        "add",
-        addAmount,
-        oldBalance,
-        newBalance,
-        paymentMethod,
-        "Customer added wallet money",
-      ]
-    );
-
-    const [rows] =await db.query(
-  `INSERT INTO users
-   (name, email, password, phone, dob, wallet_balance)
-   VALUES (?, ?, ?, ?, ?, ?)`,
-  [name, email, hashedPassword, phone, dob || null, 0]
-);
-
-    res.status(200).json({
-      success: true,
-      message: "Wallet Updated",
-      walletBalance: Number(rows[0].wallet_balance || 0),
-      user: getUserResponse(rows[0]),
-    });
-  } catch (error) {
-    console.log("Wallet Error:", error);
-
-    res.status(500).json({
-      success: false,
-      message: "Server Error",
-      error: error.message,
     });
   }
 };

@@ -235,6 +235,7 @@ const AdminFoods = () => {
               <option value="Pasta">Pasta</option>
               <option value="Rice">Rice</option>
               <option value="Drink">Drink</option>
+              <option value="Snacks">Snacks</option>
               <option value="Dessert">Dessert</option>
               <option value="Gujarati">Gujarati</option>
               <option value="Punjabi">Punjabi</option>

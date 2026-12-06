@@ -1,3 +1,4 @@
+
 const express = require("express");
 const router = express.Router();
 
@@ -8,7 +9,6 @@ const {
   login,
   getProfile,
   updateProfile,
-  addWalletMoney,
 } = require("../controllers/authController");
 
 router.post("/register", register);
@@ -16,6 +16,8 @@ router.post("/login", login);
 
 router.get("/profile", authMiddleware, getProfile);
 router.put("/profile", authMiddleware, updateProfile);
-router.put("/wallet/add", authMiddleware, addWalletMoney);
+
+// Direct wallet crediting has been disabled.
+// Wallet top-ups must use verified Razorpay payments.
 
 module.exports = router;

@@ -27,13 +27,20 @@ exports.adminLogin = async (req, res) => {
 
     const admin = admins[0];
 
-    let isMatch = false;
+    if (
+      !admin.password ||
+      typeof admin.password !== "string" ||
+      !admin.password.startsWith("$2")
+    ) {
+      console.error("Admin password is not stored as a bcrypt hash");
 
-    if (admin.password && admin.password.startsWith("$2")) {
-      isMatch = await bcrypt.compare(password, admin.password);
-    } else {
-      isMatch = password === admin.password;
+      return res.status(401).json({
+        success: false,
+        message: "Invalid admin email or password",
+      });
     }
+
+    const isMatch = await bcrypt.compare(password, admin.password);
 
     if (!isMatch) {
       return res.status(401).json({
@@ -41,14 +48,13 @@ exports.adminLogin = async (req, res) => {
         message: "Invalid admin email or password",
       });
     }
-
     const token = jwt.sign(
       {
         id: admin.id,
         email: admin.email,
         role: "admin",
       },
-      process.env.JWT_SECRET || "mysecretkey",
+      process.env.JWT_SECRET,
       { expiresIn: "7d" }
     );
 
