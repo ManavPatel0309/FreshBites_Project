@@ -2,7 +2,6 @@ const express = require("express");
 const cors = require("cors");
 const dotenv = require("dotenv");
 const http = require("http");
-const { Server } = require("socket.io");
 
 dotenv.config();
 
@@ -19,24 +18,26 @@ const allowedOrigins = [
   "http://127.0.0.1:3001",
 ];
 
-/* =========================
-   SOCKET.IO SETUP
-========================= */
-const io = new Server(server, {
-  cors: {
-    origin: allowedOrigins,
-    methods: ["GET", "POST", "PUT", "DELETE"],
-    credentials: true,
-  },
-});
 
 /* =========================
    CORS MIDDLEWARE
 ========================= */
 app.use(
   cors({
-    origin: true,
+    origin: function (origin, callback) {
+      // Allow requests without an Origin header (e.g. Postman/server-to-server)
+      if (!origin) {
+        return callback(null, true);
+      }
+
+      if (allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+
+      return callback(new Error("Not allowed by CORS"));
+    },
     credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
   })
 );
 
@@ -72,37 +73,6 @@ app.use("/api/admin", require("./routes/adminRoutes"));
 app.use("/api/foods", require("./routes/foodRoutes"));
 app.use("/api/orders", require("./routes/orderRoutes"));
 
-/* =========================
-   RIDER LIVE LOCATION STORE
-========================= */
-let riderLocation = {
-  lat: 23.0225,
-  lng: 72.5714,
-};
-
-/* =========================
-   SOCKET EVENTS
-========================= */
-io.on("connection", (socket) => {
-  console.log("🟢 User connected:", socket.id);
-
-  socket.emit("rider-location", riderLocation);
-
-  socket.on("rider-location", (data) => {
-    if (!data || !data.lat || !data.lng) return;
-
-    riderLocation = {
-      lat: Number(data.lat),
-      lng: Number(data.lng),
-    };
-
-    io.emit("rider-location", riderLocation);
-  });
-
-  socket.on("disconnect", () => {
-    console.log("🔴 User disconnected:", socket.id);
-  });
-});
 
 /* =========================
    HOME ROUTE
